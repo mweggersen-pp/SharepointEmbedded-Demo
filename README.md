@@ -11,9 +11,10 @@ Case documents for Dynamics 365. Each case gets its own SharePoint Embedded cont
   - When a case is created, it creates the container. If a case has no container yet, the container is created when the tab opens.
   - Colleagues get the same access in the container that they have to the case in Dynamics: Edit if they can write the case, Read if they can only read it. This is checked when someone opens the tab and whenever the case owner changes.
   - External contacts are invited as Microsoft Entra guests, using the email address on their contact record. They get Read or Edit, chosen from the dropdown.
+  - When a case is deleted or cancelled, its container moves to the SharePoint Embedded recycle bin, where it can be restored for 93 days. Reactivating a cancelled case restores it.
 - **The solution** (`CaseDocumentsActions/src`, unpacked) contains:
   - the signed plugin
-  - two asynchronous steps: case Create, and case Update of `ownerid`
+  - four asynchronous steps: case Create, case Delete (with a pre-image of `new_sharepointcontainer`), case Update of `ownerid`, and case Update of `statecode`
   - the sign-in redirect page `new_msalredirect.html`
   - these custom APIs, each returning JSON in `Result`:
 
@@ -36,7 +37,7 @@ In app registration `20201f3e-941f-4590-b09a-0d7623cb3844`:
 2. Add these Microsoft Graph permissions and grant admin consent:
    - delegated `FileStorageContainer.Selected`
    - application `FileStorageContainer.Selected`, `User.Invite.All` and `User.Read.All`
-3. Give the container type both delegated and application permissions for the app.
+3. Give the container type both delegated and application permissions for the app. Application permissions must include `delete`, or be `full`, so the plugin can recycle and restore containers.
 4. To invite external contacts, turn on external sharing for the container type and the tenant.
 
 ## Deploy

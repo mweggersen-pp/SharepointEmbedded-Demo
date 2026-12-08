@@ -15,6 +15,7 @@ namespace CaseDocumentsPlugin
     public class CaseDocumentsPlugin : IPlugin
     {
         private static readonly string[] ContactRoles = { "reader", "writer" };
+        private const int CancelledState = 2;
 
         public void Execute(IServiceProvider serviceProvider)
         {
@@ -38,10 +39,38 @@ namespace CaseDocumentsPlugin
 
                     if (context.MessageName == "Update")
                     {
-                        var containerId = StoredContainerId(service, context.PrimaryEntityId);
+                        var incident = service.Retrieve("incident", context.PrimaryEntityId, new ColumnSet("new_sharepointcontainer", "statecode"));
+                        var containerId = incident.GetAttributeValue<string>("new_sharepointcontainer");
+                        if (string.IsNullOrWhiteSpace(containerId))
+                        {
+                            return;
+                        }
+
+                        var graph = GraphSession.Create(service);
+                        if (IsCancelled(incident))
+                        {
+                            tracing.Trace("Case is cancelled: moving container {0} to the recycle bin.", containerId);
+                            graph.DeleteContainer(containerId);
+                            return;
+                        }
+
+                        var target = context.InputParameters.Contains("Target") ? context.InputParameters["Target"] as Entity : null;
+                        if (target != null && target.Contains("statecode"))
+                        {
+                            graph.RestoreContainer(containerId);
+                        }
+                        SyncDynamicsAccess(service, tracing, graph, context.PrimaryEntityId, containerId);
+                        return;
+                    }
+
+                    if (context.MessageName == "Delete")
+                    {
+                        var image = context.PreEntityImages.Contains("PreImage") ? context.PreEntityImages["PreImage"] : null;
+                        var containerId = image == null ? null : image.GetAttributeValue<string>("new_sharepointcontainer");
                         if (!string.IsNullOrWhiteSpace(containerId))
                         {
-                            SyncDynamicsAccess(service, tracing, GraphSession.Create(service), context.PrimaryEntityId, containerId);
+                            tracing.Trace("Case deleted: moving container {0} to the recycle bin.", containerId);
+                            GraphSession.Create(service).DeleteContainer(containerId);
                         }
                         return;
                     }
@@ -113,6 +142,11 @@ namespace CaseDocumentsPlugin
             {
                 throw new InvalidPluginExecutionException("You do not have access to this case.");
             }
+            if (IsCancelled(service.Retrieve("incident", caseId, new ColumnSet("statecode"))))
+            {
+                throw new InvalidPluginExecutionException(
+                    "This case is cancelled, so its documents are in the recycle bin. Reactivate the case to get them back.");
+            }
 
             var graph = GraphSession.Create(service);
             var containerId = EnsureContainer(service, graph, caseId);
@@ -156,6 +190,12 @@ namespace CaseDocumentsPlugin
             update["new_sharepointcontainer"] = created;
             service.Update(update);
             return created;
+        }
+
+        private static bool IsCancelled(Entity incident)
+        {
+            var state = incident.GetAttributeValue<OptionSetValue>("statecode");
+            return state != null && state.Value == CancelledState;
         }
 
         private static string StoredContainerId(IOrganizationService service, Guid caseId)
@@ -459,9 +499,15 @@ namespace CaseDocumentsPlugin
             return created.Id;
         }
 
+        // Moves the container and its files to the recycle bin, where they can be restored for 93 days.
         public void DeleteContainer(string containerId)
         {
-            Send(HttpMethod.Delete, ContainerUrl(containerId), null);
+            Send(HttpMethod.Delete, ContainerUrl(containerId), null, allowNotFound: true);
+        }
+
+        public void RestoreContainer(string containerId)
+        {
+            Send(HttpMethod.Post, Graph + "/storage/fileStorage/deletedContainers/" + Uri.EscapeDataString(containerId) + "/restore", "{}", allowNotFound: true);
         }
 
         public List<ContainerPermission> ListPermissions(string containerId)
@@ -553,7 +599,7 @@ namespace CaseDocumentsPlugin
             return Graph + "/storage/fileStorage/containers/" + Uri.EscapeDataString(containerId);
         }
 
-        private string Send(HttpMethod method, string url, string json)
+        private string Send(HttpMethod method, string url, string json, bool allowNotFound = false)
         {
             var request = new HttpRequestMessage(method, url);
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
@@ -563,6 +609,10 @@ namespace CaseDocumentsPlugin
             }
             var response = http.SendAsync(request).GetAwaiter().GetResult();
             var body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (allowNotFound && response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return "";
+            }
             if (!response.IsSuccessStatusCode)
             {
                 throw new InvalidPluginExecutionException("Microsoft Graph returned " + (int)response.StatusCode + ". " + Shorten(body));
